@@ -6,7 +6,7 @@ import re
 import shlex
 import sys
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import StringIO
 from pathlib import Path
 
@@ -17,6 +17,85 @@ SPEC_PATTERN = re.compile(r"^(?:@[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+(?:[@=]{1,2}[A
 
 _GATED_TOOLS = {"Bash", "PowerShell"}
 
+# Fetch-and-execute detection (issue: AgentJacking-class injection). These are
+# non-package RCE primitives the supply-chain audit never sees -- a downloader
+# piped straight into an interpreter, or the output of a download eval'd via
+# command substitution / Invoke-Expression. Blocked unless the operator opts
+# out for the session with LOCALGUARD_ALLOW_SHELL_PIPE.
+#
+# This layer is a denylist of known-bad shapes: best-effort defense-in-depth
+# against an attacker who controls the whole command string, NOT a complete
+# gate. The real walls are the package audit (allowlist) and the harness
+# permission prompts; keep this proportionate rather than chasing every reskin.
+_DOWNLOADERS = r"curl|wget|Invoke-WebRequest|Invoke-RestMethod|iwr|irm"
+_INTERPRETERS = (
+    r"bash|sh|zsh|ksh|dash|fish|python3?|node|nodejs|perl|ruby|php|pwsh|"
+    r"powershell|iex|Invoke-Expression"
+)
+_DOWNLOADER_RE = re.compile(rf"\b(?:{_DOWNLOADERS})\b", re.IGNORECASE)
+# Head-anchored so a downloader name inside an unrelated flag (`--curl-flag`)
+# is not mistaken for a real downloader command.
+_DOWNLOADER_HEAD_RE = re.compile(
+    rf"^\s*(?:sudo\s+)?(?:{_DOWNLOADERS})\b", re.IGNORECASE
+)
+_INTERP_HEAD_RE = re.compile(rf"^\s*(?:sudo\s+)?(?:{_INTERPRETERS})\b", re.IGNORECASE)
+_INTERPRETER_SET = {
+    "bash", "sh", "zsh", "ksh", "dash", "fish", "python", "python3", "node",
+    "nodejs", "perl", "ruby", "php", "pwsh", "powershell", "iex",
+    "invoke-expression",
+}
+# Exec-wrappers that pass their tail through to a real command, so the
+# interpreter can hide behind them (`curl x | xargs bash`, `... | timeout 5 sh`).
+_EXEC_WRAPPER_SET = {
+    "sudo", "xargs", "env", "timeout", "nohup", "command", "stdbuf",
+    "setsid", "nice", "ionice",
+}
+_FETCH_SUBST_EXEC_RE = re.compile(
+    rf"\b(?:bash|sh|zsh|python3?|node|perl|ruby|pwsh|powershell)\b\s+-c\b"
+    rf"[^\n]*\$\(\s*(?:{_DOWNLOADERS})\b",
+    re.IGNORECASE,
+)
+# Process substitution: `bash <(curl ...)` -- interpreter head, download in args.
+_PROC_SUBST_EXEC_RE = re.compile(
+    rf"\b(?:{_INTERPRETERS})\b[^\n]*<\(\s*(?:{_DOWNLOADERS})\b", re.IGNORECASE
+)
+_IEX_DOWNLOAD_RE = re.compile(
+    rf"\b(?:iex|Invoke-Expression)\b[^\n]*"
+    rf"(?:DownloadString|DownloadFile|{_DOWNLOADERS})",
+    re.IGNORECASE,
+)
+# Non-HTTP exfil / download LOLBins. A denylist is inherently incomplete --
+# this is best-effort defense-in-depth, not a guarantee (see module note).
+_LOLBIN_RES = (
+    re.compile(r"/dev/(?:tcp|udp)/", re.IGNORECASE),
+    re.compile(r"\bcertutil\b[^\n]*-(?:urlcache|verifyctl|f)\b", re.IGNORECASE),
+    re.compile(r"\bbitsadmin\b[^\n]*/transfer\b", re.IGNORECASE),
+    re.compile(r"\bStart-BitsTransfer\b", re.IGNORECASE),
+    re.compile(r"\bn(?:c|cat)\b\s+[^\n|]*\b\d{2,5}\b", re.IGNORECASE),
+    re.compile(r"\b(?:scp|rsync)\b[^|\n]*\s\S+@\S+:", re.IGNORECASE),
+)
+
+# Network upload / POST-exfil: a downloader carrying a request body or file
+# upload to an external host. Curl short flags are matched CASE-SENSITIVELY --
+# `-D` (dump-header) and `-f`/`--fail` are reads and must not collide with the
+# upload flags `-d`/`-F`. PowerShell flags are case-insensitive by language.
+_CURL_UPLOAD_RE = re.compile(
+    r"(?:^|\s)(?:"
+    r"-d|--data(?:-raw|-binary|-ascii|-urlencode)?|"
+    r"-F|--form|"
+    r"-T|--upload-file|"
+    r"--post-data|--post-file|--body-data|--body-file"
+    r")(?:[=\s]|$)"
+)
+_PS_UPLOAD_RE = re.compile(
+    r"(?:-InFile|-Body|-Form)\b|-Method\s+(?:Post|Put|Patch)\b",
+    re.IGNORECASE,
+)
+_URL_HOST_RE = re.compile(
+    r"https?://(?:[^/@\s'\"]*@)?([^/:\s'\"]+)", re.IGNORECASE
+)
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"}
+
 
 @dataclass(frozen=True)
 class ExtractedInstall:
@@ -25,6 +104,7 @@ class ExtractedInstall:
     profile_hint: str | None = None
     profile_reason: str | None = None
     block_reason: str | None = None
+    tolerate_unresolved: bool = False
 
 
 def _parse_payload(text: str) -> dict | None:
@@ -38,12 +118,32 @@ def _parse_payload(text: str) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _looks_unresolved(exc: Exception) -> bool:
+    """A registry resolution miss (package does not exist) vs a real error.
+    Only a genuine 'not found' is safe to pass through -- network/other
+    failures must still fail closed."""
+    msg = str(exc).lower()
+    return "resolve" in msg or "no tarball" in msg or "no downloadable artifact" in msg
+
+
 def run_hook(stdin_text: str, stderr=sys.stderr, stdout=sys.stdout) -> int:
     payload = _parse_payload(stdin_text)
     if payload is None or payload.get("tool_name") not in _GATED_TOOLS:
         return 0
     command = (payload.get("tool_input") or {}).get("command") or ""
     cwd = payload.get("cwd") or os.getcwd()
+    danger = detect_dangerous_patterns(command)
+    if danger:
+        for reason in danger:
+            stderr.write(f"[localguard] BLOCK (shell): {reason}\n")
+        stderr.write(
+            "[localguard] refusing remote-driven execution/exfil. Stage to a "
+            "file and audit it first -- or, if you trust this exact command, "
+            "prefix it for one run: `LOCALGUARD_ALLOW_SHELL_PIPE=1 <cmd>` "
+            "(fetch-and-execute) / `LOCALGUARD_ALLOW_NET_UPLOAD=1 <cmd>` "
+            "(uploads/exfil transports).\n"
+        )
+        return 2
     installs = extract_installs(command, cwd=cwd)
     if not installs:
         return 0
@@ -57,6 +157,13 @@ def run_hook(stdin_text: str, stderr=sys.stderr, stdout=sys.stdout) -> int:
             try:
                 node = deps_mod.audit_tree(spec, ecosystem=install.ecosystem, profile=install.profile_hint, profile_reason=install.profile_reason)
             except Exception as exc:
+                if install.tolerate_unresolved and _looks_unresolved(exc):
+                    stdout.write(
+                        f"[localguard] SKIP {spec} ({install.ecosystem}): not a "
+                        f"registry package -- likely a local/aliased command "
+                        f"(e.g. `npx tsc`), nothing to fetch\n"
+                    )
+                    continue
                 stderr.write(f"[localguard] BLOCK {spec} ({install.ecosystem}): preflight error: {exc}\n")
                 blockers.append(f"{spec} ({install.ecosystem}): preflight-error")
                 continue
@@ -145,9 +252,34 @@ def extract_installs(command: str, cwd: str | None = None) -> list[ExtractedInst
         install = _classify(tokens, cwd)
         if install is None:
             continue
+        remote = _remote_source_reason(tokens)
+        if remote and not install.block_reason:
+            install = replace(install, specs=[], block_reason=remote)
         if install.specs or install.block_reason:
             installs.append(install)
     return installs
+
+
+_REMOTE_SOURCE_RE = re.compile(
+    r"^(?:(?:git|hg|svn|bzr)\+|https?://|git://|ssh://)", re.IGNORECASE
+)
+
+
+def _remote_source_reason(tokens: list[str]) -> str | None:
+    """A VCS / URL install target installs and runs arbitrary code the
+    registry audit never sees. Only reached for recognized install verbs
+    (callers pass `_classify`-accepted fragments), so a bare `curl https://...`
+    is unaffected. Local archives (`./dist/x.whl`) are left alone."""
+    hits = [
+        t for t in (_strip_surrounding_quotes(x) for x in tokens)
+        if _REMOTE_SOURCE_RE.match(t)
+    ]
+    if not hits:
+        return None
+    return (
+        f"remote/unauditable install source(s) {hits} -- stage and review "
+        f"before installing"
+    )
 
 
 def _split_chained(command: str) -> list[str]:
@@ -171,8 +303,14 @@ def _classify(tokens: list[str], cwd: str | None = None) -> ExtractedInstall | N
     if head == "uv" and len(tokens) >= 3 and tokens[1].lower() == "tool" and tokens[2].lower() in {"install", "run"}:
         verb = f"uv tool {tokens[2].lower()}"
         return ExtractedInstall(ecosystem="pypi", specs=_specs_after_flags(tokens[3:]), profile_hint="mcp-server", profile_reason=f"install-verb: {verb}")
-    if head == "npx" and len(tokens) >= 2 and _has_yes_flag(tokens[1:]):
-        return ExtractedInstall(ecosystem="npm", specs=_specs_after_flags(tokens[1:]), profile_hint="mcp-server", profile_reason="install-verb: npx -y")
+    if head == "npx" and len(tokens) >= 2:
+        return _classify_npx(tokens[1:], cwd)
+    if head == "bunx" and len(tokens) >= 2:
+        return _classify_npx(tokens[1:], cwd)
+    if head in {"npm", "pnpm"} and len(tokens) >= 3 and tokens[1].lower() == "exec":
+        return _classify_npx(tokens[2:], cwd)
+    if head in {"pnpm", "yarn"} and len(tokens) >= 3 and tokens[1].lower() == "dlx":
+        return _classify_npx(tokens[2:], cwd)
     # Regular install verbs -- profile defaults to plugin; later auto-detect
     # passes (name convention, content) may still upgrade to mcp-server.
     if head in {"pip", "pip3"} and len(tokens) >= 2 and tokens[1].lower() == "install":
@@ -375,6 +513,191 @@ def _extract_uv_project_override(sub_tokens: list[str]) -> str | None:
             return tok.split("=", 1)[1]
         i += 1
     return None
+
+
+def detect_dangerous_patterns(command: str) -> list[str]:
+    """Non-package fetch-and-execute shapes the supply-chain audit can't see.
+
+    Returns one reason per matched shape; empty when clean. Each shape has
+    its own session opt-out: LOCALGUARD_ALLOW_SHELL_PIPE for fetch-and-execute,
+    LOCALGUARD_ALLOW_NET_UPLOAD for network upload / POST-exfil.
+    """
+    reasons: list[str] = []
+    if not os.environ.get("LOCALGUARD_ALLOW_SHELL_PIPE"):
+        if _pipes_download_into_shell(command):
+            reasons.append(
+                "pipes downloaded content straight into a shell/interpreter "
+                "(fetch-and-execute)"
+            )
+        if (
+            _FETCH_SUBST_EXEC_RE.search(command)
+            or _IEX_DOWNLOAD_RE.search(command)
+            or _PROC_SUBST_EXEC_RE.search(command)
+        ):
+            reasons.append(
+                "executes the output of a network download via command "
+                "substitution / process substitution / Invoke-Expression"
+            )
+    if not os.environ.get("LOCALGUARD_ALLOW_NET_UPLOAD"):
+        if _uploads_to_external_host(command):
+            reasons.append(
+                "uploads local data to an external host via a downloader "
+                "(network exfiltration)"
+            )
+        if _uses_lolbin_transport(command):
+            reasons.append(
+                "uses a non-HTTP exfil/download transport "
+                "(nc/scp/rsync/certutil/bitsadmin/dev-tcp)"
+            )
+    return reasons
+
+
+def _uploads_to_external_host(command: str) -> bool:
+    """True when a single command carries a request body / file upload to a
+    non-local URL. Requires all three signals to co-occur in one fragment --
+    downloader, upload flag, and a visible external host -- so reads
+    (`curl -o f https://x`) and local POSTs (`curl -d {} http://127.0.0.1`)
+    stay clean. A host hidden in a variable is not visible here and is not
+    blocked; the injection case carries a literal attacker URL."""
+    for fragment in re.split(r"&&|\|\||;|\||\n", command):
+        if not _DOWNLOADER_RE.search(fragment):
+            continue
+        if not (_CURL_UPLOAD_RE.search(fragment) or _PS_UPLOAD_RE.search(fragment)):
+            continue
+        hosts = _URL_HOST_RE.findall(fragment)
+        if any(h.lower() not in _LOCAL_HOSTS for h in hosts):
+            return True
+    return False
+
+
+def _pipes_download_into_shell(command: str) -> bool:
+    """True when a downloader stage sits upstream of an interpreter stage
+    within one statement.
+
+    Scoped to a single statement (split on && || ; newline) so an unrelated
+    later pipe (`curl x -o f && cat f | bash f`) stays clean. Within the
+    statement the downloader may be any number of stages upstream, so an
+    intermediate decoder (`curl x | base64 -d | bash`) does not slip past.
+    """
+    for statement in re.split(r"&&|\|\||;|\n", command):
+        stages = statement.split("|")
+        downloaders = [i for i, s in enumerate(stages) if _DOWNLOADER_HEAD_RE.match(s)]
+        if not downloaders:
+            continue
+        interpreters = [i for i, s in enumerate(stages) if _stage_runs_interpreter(s)]
+        if interpreters and min(downloaders) < max(interpreters):
+            return True
+    return False
+
+
+def _stage_runs_interpreter(stage: str) -> bool:
+    """True when a pipe stage executes an interpreter, seeing through leading
+    exec-wrappers (`xargs bash`, `timeout 5 sh`, `env FOO=bar bash`)."""
+    try:
+        tokens = shlex.split(stage, posix=False)
+    except ValueError:
+        tokens = stage.split()
+    i = 0
+    while i < len(tokens):
+        token = tokens[i].lower()
+        if token in _INTERPRETER_SET:
+            return True
+        if token not in _EXEC_WRAPPER_SET:
+            return False
+        i += 1
+        while i < len(tokens) and (
+            tokens[i].startswith("-") or tokens[i].isdigit() or "=" in tokens[i]
+        ):
+            i += 1
+    return False
+
+
+def _uses_lolbin_transport(command: str) -> bool:
+    return any(rx.search(command) for rx in _LOLBIN_RES)
+
+
+def _classify_npx(args: list[str], cwd: str | None) -> ExtractedInstall | None:
+    explicit, run_target = _npx_packages(args)
+    specs: list[str] = []
+    for pkg in explicit:
+        norm = _normalize_spec(_strip_surrounding_quotes(pkg))
+        if norm is not None:
+            specs.append(norm)
+    # A bare `npx <tool>` resolving to a locally-installed binary is a local
+    # tool run (npx eslint / tsc / vite), not a remote fetch -- skip it. An
+    # explicit `-p <pkg>` is always remote-resolved, so it is audited even
+    # when a same-named local bin exists.
+    if not explicit and run_target is not None:
+        if not _local_bin_exists(_bin_name(run_target), cwd):
+            norm = _normalize_spec(_strip_surrounding_quotes(run_target))
+            if norm is not None:
+                specs.append(norm)
+    if not specs:
+        return None
+    verb = "npx -y" if _has_yes_flag(args) else "npx"
+    # The run target is a command name that may not be an npm package (e.g.
+    # `npx tsc` -> the `typescript` package). When it came from the run target
+    # alone, tolerate a registry miss as pass-through rather than a hard block.
+    return ExtractedInstall(
+        ecosystem="npm",
+        specs=specs,
+        profile_hint="mcp-server",
+        profile_reason=f"install-verb: {verb}",
+        tolerate_unresolved=not explicit,
+    )
+
+
+_NPX_PACKAGE_FLAGS = {"-p", "--package"}
+_NPX_VALUE_FLAGS = _NPX_PACKAGE_FLAGS | {"-c", "--call"}
+
+
+def _npx_packages(args: list[str]) -> tuple[list[str], str | None]:
+    """Split npx args into explicit `-p <pkg>` packages and the run target
+    (the first bare positional -- the command npx will fetch-and-run)."""
+    explicit: list[str] = []
+    run_target: str | None = None
+    expect_package = False
+    skip_value = False
+    for tok in args:
+        if expect_package:
+            explicit.append(tok)
+            expect_package = False
+            continue
+        if skip_value:
+            skip_value = False
+            continue
+        if tok in _NPX_PACKAGE_FLAGS:
+            expect_package = True
+            continue
+        if tok.startswith(("--package=",)):
+            explicit.append(tok.split("=", 1)[1])
+            continue
+        if tok in _NPX_VALUE_FLAGS:
+            skip_value = True
+            continue
+        if tok.startswith("-"):
+            continue
+        run_target = tok
+        break  # remaining positionals are args to the tool, not packages
+    return explicit, run_target
+
+
+def _bin_name(spec: str) -> str:
+    """Best-effort command name for a run target: drop a version suffix and
+    take the basename of a scoped spec (`@scope/foo@1` -> `foo`)."""
+    name, _version = _split_name_version(_strip_surrounding_quotes(spec))
+    return name.rsplit("/", 1)[-1]
+
+
+def _local_bin_exists(cmd: str, cwd: str | None) -> bool:
+    if not cmd:
+        return False
+    start = Path(cwd) if cwd else Path.cwd()
+    for parent in (start, *start.parents):
+        bindir = parent / "node_modules" / ".bin"
+        if any((bindir / f"{cmd}{ext}").exists() for ext in ("", ".cmd", ".ps1")):
+            return True
+    return False
 
 
 def _has_yes_flag(args: list[str]) -> bool:
