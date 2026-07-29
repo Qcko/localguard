@@ -61,7 +61,7 @@ def _env_entry(key: str, env_var: str) -> dict[str, Any]:
     raw = os.environ.get(env_var)
     return {
         "key": key,
-        "value": raw if raw else f"(unset — set {env_var})",
+        "value": raw if raw else f"(unset -- set {env_var})",
         "env_var": env_var,
         "builtin_default": None,
         "source": "env" if raw else "unset",
@@ -1016,7 +1016,7 @@ def _handle_diff(args: argparse.Namespace) -> int:
     candidate = audit.audit_path(args.path).to_dict()
     baseline = _resolve_baseline(args.project, candidate)
     if baseline is None:
-        _emit_json({"error": "no baseline found — run `localguard pin` first"}, pretty=True)
+        _emit_json({"error": "no baseline found -- run `localguard pin` first"}, pretty=True)
         return 2
     drift = diff.diff_reports(baseline, candidate)
     _emit_json(drift.to_dict(), pretty=args.pretty)

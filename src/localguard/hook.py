@@ -712,7 +712,7 @@ def _specs_after_flags(args: list[str]) -> list[str]:
             skip_next = False
             continue
         if _REDIRECT_TOKEN.match(token):
-            break  # shell redirection — anything after is not pkg args
+            break  # shell redirection -- anything after is not pkg args
         token = _strip_surrounding_quotes(token)
         if token.startswith("-"):
             if token in {"-r", "--requirement", "-c", "--constraint", "-e", "--editable", "-t", "--target"}:

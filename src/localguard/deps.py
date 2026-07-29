@@ -171,7 +171,7 @@ def _parse_egg_requires(path: Path) -> list[DepRequirement]:
         if not line:
             continue
         if line.startswith("["):
-            break  # extras section — stop at first [extra] header
+            break  # extras section -- stop at first [extra] header
         parsed = parse_requirement(line)
         if parsed:
             reqs.append(parsed)

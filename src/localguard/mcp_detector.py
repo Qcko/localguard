@@ -1,3 +1,4 @@
+# rule-guard:allow ascii-source - the zero-width and bidi codepoints on these lines ARE the attack this module detects; replacing them would silently disarm the check.
 from __future__ import annotations
 
 import ast

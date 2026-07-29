@@ -1,3 +1,4 @@
+# rule-guard:allow ascii-source - the BOM and replacement character are the edge-case input this test exists to cover.
 """Edge cases for the file walker and per-language parsers.
 
 Gap 9 of TESTING_PLAN.md. None of these have known regressions, but

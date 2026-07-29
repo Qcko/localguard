@@ -50,7 +50,7 @@ def test_library_commands_resolve_root_from_env_without_attr_patch(
     # not fire for bare-name references inside manifest's own functions
     # (PEP 562 covers external attribute access only), so the env-var
     # production path raised NameError in every library-reading command.
-    # This test deliberately does NOT monkeypatch the attribute — setting it
+    # This test deliberately does NOT monkeypatch the attribute -- setting it
     # creates a real module global that masks the bug.
     lib = tmp_path / "lib"
     monkeypatch.setenv("LOCALGUARD_LIBRARY", str(lib))

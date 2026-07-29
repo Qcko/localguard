@@ -1,3 +1,4 @@
+# rule-guard:allow ascii-source - bidi and zero-width characters are the fixtures under test, not decoration.
 from pathlib import Path
 
 from localguard import audit, mcp_detector, walker

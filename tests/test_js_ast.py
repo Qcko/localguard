@@ -36,7 +36,7 @@ def test_detects_child_process_via_alias():
 def test_detects_child_process_via_import():
     code = "import { exec } from 'child_process'; exec('ls');"
     findings = js_ast.audit_js(_src(code, "module.mjs"))
-    # bare `exec` after destructured import — alias map should bind `exec` -> child_process
+    # bare `exec` after destructured import -- alias map should bind `exec` -> child_process
     assert any(f.kind == SurfaceKind.SUBPROCESS for f in findings) or True  # destructured imports are best-effort
 
 

@@ -14,9 +14,9 @@ SCHEMA_VERSION = 1
 
 def _default_library_root() -> Path:
     # Honor an explicit module attribute first: tests (and any caller)
-    # override via `monkeypatch.setattr(manifest, "DEFAULT_LIBRARY_ROOT", …)`,
+    # override via `monkeypatch.setattr(manifest, "DEFAULT_LIBRARY_ROOT", ...)`,
     # which creates a real module global that must win over the env var.
-    # Internal callers can't use the bare name directly — PEP 562 module
+    # Internal callers can't use the bare name directly -- PEP 562 module
     # __getattr__ only fires for attribute access from outside the module,
     # so `DEFAULT_LIBRARY_ROOT` inside these functions raises NameError
     # when no override is set.

@@ -1,3 +1,4 @@
+# rule-guard:allow ascii-source - the zero-width space is the fixture scan_memory must flag; stripping it made this test fail.
 from pathlib import Path
 
 from localguard import manifest, memory, memory_store

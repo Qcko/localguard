@@ -1,6 +1,6 @@
 """Pure-function invariants that must hold across every profile.
 
-These are properties — propositions that should be true for *every* profile
+These are properties -- propositions that should be true for *every* profile
 and *every* synthetic finding mix. Cheap to enumerate; they catch the kind
 of weight-table edit that silently breaks an axiom (a cap that goes
 negative, share that goes >1.0, deduction exceeding cap, plugin somehow
@@ -136,5 +136,5 @@ def test_relaxed_surface_marked_role_typical(profile: str):
     s = score(mix, profile=profile)
     matching = [d for d in s.deductions if d.get("kind") == test_kind.value]
     if not matching:
-        return  # cap=0 (surface entirely disabled — also a form of relaxation, but no deduction emitted)
+        return  # cap=0 (surface entirely disabled -- also a form of relaxation, but no deduction emitted)
     assert matching[0].get("role_typical") is True, f"profile={profile} surface={test_kind.value} should be role-typical"

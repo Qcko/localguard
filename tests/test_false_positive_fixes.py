@@ -1,3 +1,4 @@
+# rule-guard:allow ascii-source - the zero-width joiner is the fixture the detector must flag; stripping it made this test fail.
 """Targeted regression tests for the false-positives surfaced by the
 retroactive GLaDOS web-client audit (vite/typescript/esbuild/rollup).
 
