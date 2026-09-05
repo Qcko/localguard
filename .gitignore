@@ -16,6 +16,10 @@ tests/calibration/data/
 tests/calibration/data_index.json
 
 # Claude Code runtime state (lock files, transient scheduled-task bookkeeping).
+# settings.local.json is PERSONAL: it accumulates per-machine permission entries
+# with local absolute paths, so it must never be tracked. Team-wide settings
+# belong in .claude/settings.json instead.
+.claude/settings.local.json
 .claude/scheduled_tasks.lock
 .claude/worktrees/
 
