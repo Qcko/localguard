@@ -72,8 +72,19 @@ _LOLBIN_RES = (
     re.compile(r"\bbitsadmin\b[^\n]*/transfer\b", re.IGNORECASE),
     re.compile(r"\bStart-BitsTransfer\b", re.IGNORECASE),
     re.compile(r"\bn(?:c|cat)\b\s+[^\n|]*\b\d{2,5}\b", re.IGNORECASE),
-    re.compile(r"\b(?:scp|rsync)\b[^|\n]*\s\S+@\S+:", re.IGNORECASE),
 )
+
+# scp/rsync to a remote host. Checked per statement so a destination the user
+# trusts (LOCALGUARD_TRUSTED_UPLOAD_HOSTS, set in the environment the agent is
+# launched from -- never in the command text, which whoever writes the command
+# controls) passes, while any other remote in the same command still blocks.
+_REMOTE_COPY_RE = re.compile(r"\b(?:scp|rsync)\b", re.IGNORECASE)
+_NESTED_REMOTE_COPY_RE = re.compile(r"[`(]\s*(?:sudo\s+)?(?:scp|rsync)\b", re.IGNORECASE)
+_REMOTE_COPY_REDIRECT_RE = re.compile(r"\bRSYNC_(?:RSH|CONNECT_PROG)\b")
+_REDIRECT_SHORT_FLAGS = set("oSFJe")
+_VALUE_SHORT_FLAGS = set("iPlcB")
+_WINDOWS_DRIVE_PATH_RE = re.compile(r"[A-Za-z]:[\\/]")
+_TRUSTABLE_HOST_RE = re.compile(r"[A-Za-z0-9.\-]+")
 
 # Network upload / POST-exfil: a downloader carrying a request body or file
 # upload to an external host. Curl short flags are matched CASE-SENSITIVELY --
@@ -139,9 +150,12 @@ def run_hook(stdin_text: str, stderr=sys.stderr, stdout=sys.stdout) -> int:
         stderr.write(
             "[localguard] refusing remote-driven execution/exfil. Stage to a "
             "file and audit it first -- or, if you trust this exact command, "
-            "prefix it for one run: `LOCALGUARD_ALLOW_SHELL_PIPE=1 <cmd>` "
-            "(fetch-and-execute) / `LOCALGUARD_ALLOW_NET_UPLOAD=1 <cmd>` "
-            "(uploads/exfil transports).\n"
+            "set an opt-out in the environment the agent is launched from "
+            "(a prefix in the command text is not seen by this hook): "
+            "LOCALGUARD_ALLOW_SHELL_PIPE=1 (fetch-and-execute), "
+            "LOCALGUARD_ALLOW_NET_UPLOAD=1 (uploads/exfil transports), or "
+            "LOCALGUARD_TRUSTED_UPLOAD_HOSTS=<host,...> to let scp/rsync reach "
+            "only those hosts.\n"
         )
         return 2
     installs = extract_installs(command, cwd=cwd)
@@ -613,7 +627,105 @@ def _stage_runs_interpreter(stage: str) -> bool:
 
 
 def _uses_lolbin_transport(command: str) -> bool:
-    return any(rx.search(command) for rx in _LOLBIN_RES)
+    if any(rx.search(command) for rx in _LOLBIN_RES):
+        return True
+    trusted = _trusted_upload_hosts()
+    return any(
+        _copies_to_untrusted(fragment, trusted, depth=0)
+        for fragment in re.split(r"&|\|\||;|\||\n", command)
+    )
+
+
+def _copies_to_untrusted(fragment: str, trusted: set[str], depth: int) -> bool:
+    """Fail closed. A statement naming scp/rsync is examined wherever the
+    program sits (after time/nice/sudo -u/...), and a quoted argument that
+    itself mentions it (bash -c "...", a commit message) is examined as a
+    statement of its own."""
+    if not _REMOTE_COPY_RE.search(fragment):
+        return False
+    if depth > 3 or _NESTED_REMOTE_COPY_RE.search(fragment):
+        return True
+    tokens = _split_or_none(fragment.replace("\\", "/"))
+    if tokens is None:
+        return True
+    start = _remote_copy_program_index(tokens)
+    if start is not None and not _copies_only_to_trusted(fragment, tokens[start:], trusted):
+        return True
+    return any(
+        _copies_to_untrusted(token, trusted, depth + 1)
+        for token in tokens
+        if re.search(r"\s", token)
+    )
+
+
+def _remote_copy_program_index(tokens: list[str]) -> int | None:
+    for i, token in enumerate(tokens):
+        if _program_name(token) in {"scp", "rsync"}:
+            return i
+    return None
+
+
+def _program_name(token: str) -> str:
+    return token.rsplit("/", 1)[-1].lower().removesuffix(".exe")
+
+
+def _trusted_upload_hosts() -> set[str]:
+    raw = os.environ.get("LOCALGUARD_TRUSTED_UPLOAD_HOSTS", "")
+    return {h.strip().lower() for h in re.split(r"[,\s]+", raw) if h.strip()}
+
+
+def _split_or_none(fragment: str) -> list[str] | None:
+    try:
+        return shlex.split(fragment, posix=True)
+    except ValueError:
+        return None
+
+
+def _copies_only_to_trusted(fragment: str, args: list[str], trusted: set[str]) -> bool:
+    """A copy with no remote at all is local and passes; otherwise every
+    remote-looking argument must name a trusted host, and nothing in the
+    statement may reroute the connection (-o/-S/-F/-J/-e, --rsh, RSYNC_RSH)."""
+    is_rsync = _program_name(args[0]) == "rsync"
+    remotes = [a for a in args[1:] if _looks_remote(a, is_rsync)]
+    if not remotes:
+        return True
+    if not trusted or _redirects_connection(fragment, args):
+        return False
+    return all(_remote_host(a) in trusted for a in remotes)
+
+
+def _looks_remote(token: str, is_rsync: bool) -> bool:
+    if "://" in token or "::" in token:
+        return True
+    if ":" not in token or token.startswith("-"):
+        return False
+    return is_rsync or not _WINDOWS_DRIVE_PATH_RE.match(token)
+
+
+def _remote_host(token: str) -> str | None:
+    if "://" in token:
+        return None
+    host = token.split(":", 1)[0].rsplit("@", 1)[-1].lower()
+    return host if _TRUSTABLE_HOST_RE.fullmatch(host) and len(host) > 1 else None
+
+
+def _redirects_connection(fragment: str, args: list[str]) -> bool:
+    if _REMOTE_COPY_REDIRECT_RE.search(fragment):
+        return True
+    return any(t.startswith("--rsh") or t == "-" or _short_flags_redirect(t) for t in args)
+
+
+def _short_flags_redirect(token: str) -> bool:
+    """Read a short-flag cluster up to its first value-taking flag, so the
+    glued value of -i/-P/-l/-c (a key path) is not mistaken for flags."""
+    if not re.match(r"-[A-Za-z0-9]", token):
+        return False
+    for flag in token[1:]:
+        if flag in _REDIRECT_SHORT_FLAGS:
+            return True
+        if flag in _VALUE_SHORT_FLAGS:
+            return False
+    return False
 
 
 def _classify_npx(args: list[str], cwd: str | None) -> ExtractedInstall | None:

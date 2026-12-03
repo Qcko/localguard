@@ -18,6 +18,13 @@ Global library location is required via `LOCALGUARD_LIBRARY`; cache via
 your project tree (e.g. `%USERPROFILE%\.localguard\library`). Project
 pin lives at `<project>/.localguard/pinned.json`.
 
+The Bash hook's shell gate reads its opt-outs from the environment the agent
+is launched from (persist with `setx`); a `VAR=1` prefix in the command text
+is never seen by the hook. `LOCALGUARD_TRUSTED_UPLOAD_HOSTS=<host,...>` lets
+scp/rsync reach only those hosts, with no ssh options that could redirect the
+connection; `LOCALGUARD_ALLOW_NET_UPLOAD=1` and `LOCALGUARD_ALLOW_SHELL_PIPE=1`
+switch a whole check off.
+
 ## Surfaces detected (v0)
 
 - Outbound network (`requests`, `httpx`, `urllib`, `socket.connect`, `aiohttp`, `websockets`)
